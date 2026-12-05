@@ -129,7 +129,7 @@ class ClimateAdaptiveWowFogView @JvmOverloads constructor(
             context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            vibrator?.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TEXTURE_TICK))
+            vibrator?.vibrate(VibrationEffect.createPredefined(VibrationEffect.CLOCK_TICK))
         }
     }
 }
