@@ -1,7 +1,6 @@
 package com.example.eyedistance
 import com.example.eyedistance.v5.PurkinjeClinicalSummary
 
-
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
