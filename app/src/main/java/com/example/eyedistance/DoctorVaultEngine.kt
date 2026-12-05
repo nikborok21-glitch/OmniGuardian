@@ -1,5 +1,4 @@
 package com.example.eyedistance
-import com.example.eyedistance.v5.PurkinjeClinicalSummary
 
 import android.content.Context
 import android.graphics.Canvas
@@ -133,3 +132,11 @@ object DoctorVaultEngine {
         return outFile
     }
 }
+data class PurkinjeClinicalSummary(
+    val leftEyeIpMm: Float = 31.5f,
+    val rightEyeIpMm: Float = 31.5f,
+    val totalIpdMm: Float = 63.0f,
+    val viewingDistanceCm: Float = 40.0f,
+    val corneaRadiusMm: Float = 7.8f,
+    val confidenceScore: Float = 0.95f
+)
