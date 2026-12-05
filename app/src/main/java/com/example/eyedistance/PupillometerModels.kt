@@ -75,7 +75,6 @@ data class CameraCalibrationParams(
     val cy: Float,
     val k1: Float
 )
-package com.example.eyedistance.v5
 
 object OpticalConstants {
     const val PRIOR_CORNEA_RADIUS_MM = 7.80f
