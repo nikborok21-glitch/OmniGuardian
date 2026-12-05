@@ -53,7 +53,10 @@ class BioShieldService : Service(), LifecycleOwner {
         const val ACTION_GAME_MODE_CHANGED = "com.example.eyedistance.ACTION_GAME_MODE_CHANGED"
         const val EXTRA_IS_GAME_ACTIVE = "extra_is_game_active"
         const val EXTRA_TARGET_DISTANCE_CM = "extra_target_distance_cm"
-    }
+   @Volatile var liveUiOpticalDistanceCm: Float? = null
+@Volatile var liveUiOpticalTimestampMs: Long = 0L
+@Volatile var enableUltrasonicSonar: Boolean = true
+ }
 
     private val lifecycleRegistry = LifecycleRegistry(this)
     override val lifecycle: Lifecycle get() = lifecycleRegistry
