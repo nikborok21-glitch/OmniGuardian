@@ -133,10 +133,8 @@ object DoctorVaultEngine {
     }
 }
 data class PurkinjeClinicalSummary(
-    val leftEyeIpMm: Float = 31.5f,
-    val rightEyeIpMm: Float = 31.5f,
-    val totalIpdMm: Float = 63.0f,
-    val viewingDistanceCm: Float = 40.0f,
-    val corneaRadiusMm: Float = 7.8f,
-    val confidenceScore: Float = 0.95f
+    val estimatedIpdMm: Float = 63.0f,
+    val hirschbergAsymmetryDeg: Float = 0.0f,
+    val confidence: Float = 0.95f
 )
+
