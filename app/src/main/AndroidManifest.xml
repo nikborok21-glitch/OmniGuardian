@@ -27,13 +27,12 @@
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <application
-        android:name=".OmniGuardianApp"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="false"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.OmniGuardian">
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
 
         <!-- Main Entry & 4-Step Progressive Onboarding -->
         <activity
