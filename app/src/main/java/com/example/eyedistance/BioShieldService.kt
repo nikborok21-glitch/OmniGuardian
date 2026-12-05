@@ -81,6 +81,9 @@ class BioShieldService : Service(), LifecycleOwner {
     private var lastTickTimestampMs: Long = 0L
     private var accumulatedDiopterHours: Float = 0.0f
     private var lastOpticalAnalyzeMs: Long = 0L
+    private val isSonarBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var smoothedBarrierStrength: Float = 0f
+    private var safeHoldStartMs: Long = 0L
 
     @Volatile private var forceTestFogUntilMs: Long = 0L
     @Volatile private var cachedOpticalDistanceCm: Float? = null
@@ -276,11 +279,18 @@ class BioShieldService : Service(), LifecycleOwner {
             }
             lastTickTimestampMs = nowMs
 
-            if (ContextCompat.checkSelfPermission(this@BioShieldService, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+              val hasFreshCamera = (nowMs - liveUiOpticalTimestampMs in 0L..2000L) || (nowMs - cachedOpticalTimestampMs in 0L..2000L)
+            if (enableUltrasonicSonar &&
+                !hasFreshCamera &&
+                ContextCompat.checkSelfPermission(this@BioShieldService, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+                isSonarBusy.compareAndSet(false, true)
+            ) {
                 Thread {
-                    val sonarCm = fhssSonar?.measureProximityOnceCm()
-                    if (sonarCm != null) {
-                        onNewSonarMeasurement(sonarCm)
+                    try {
+                        val sonarCm = fhssSonar?.measureProximityOnceCm()
+                        if (sonarCm != null) onNewSonarMeasurement(sonarCm)
+                    } finally {
+                        isSonarBusy.set(false)
                     }
                 }.start()
             }
@@ -298,15 +308,29 @@ class BioShieldService : Service(), LifecycleOwner {
 
             val isTestFog = nowMs < forceTestFogUntilMs
             val effectiveDist = if (isTestFog) 21.0f else measuredDistanceCm
-            val rawBarrier = when {
+
+            val targetBarrier = when {
                 isTestFog -> 0.88f
-                effectiveDist < targetSafeDistanceCm -> ((targetSafeDistanceCm - effectiveDist) / 11f).coerceIn(0.18f, 1.0f)
-                else -> (verdict?.earlyFrostIntensity ?: 0f)
+                effectiveDist < targetSafeDistanceCm -> {
+                    safeHoldStartMs = 0L
+                    ((targetSafeDistanceCm - effectiveDist) / 10f).coerceIn(0.28f, 1.0f)
+                }
+                effectiveDist > targetSafeDistanceCm + 3.0f -> {
+                    if (safeHoldStartMs == 0L) safeHoldStartMs = nowMs
+                    if (nowMs - safeHoldStartMs > 1200L) 0f else smoothedBarrierStrength
+                }
+                else -> {
+                    if (smoothedBarrierStrength > 0.15f) smoothedBarrierStrength else (verdict?.earlyFrostIntensity ?: 0f)
+                }
             }
+
+            val alpha = if (targetBarrier > smoothedBarrierStrength) 0.35f else 0.18f
+            smoothedBarrierStrength += alpha * (targetBarrier - smoothedBarrierStrength)
+            if (smoothedBarrierStrength < 0.02f) smoothedBarrierStrength = 0f
 
             overlayManager?.updateUnifiedOptics(
                 distanceCm = effectiveDist,
-                barrierStrength = rawBarrier,
+                barrierStrength = smoothedBarrierStrength,
                 biome = ClimateBiome.CONTINENTAL_WINTER,
                 outdoorTempC = 18f,
                 isChildMode = true,
@@ -326,7 +350,8 @@ class BioShieldService : Service(), LifecycleOwner {
                 put("lastDistanceCm", effectiveDist.toDouble())
                 put("activeSensorSource", if (isTestFog) "TEST_FOG_DEMO" else activeSensorSource)
                 put("riskLevel", clinicalLoad.riskLevel)
-                put("earlyFrostIntensity", rawBarrier.toDouble())
+                put("earlyFrostIntensity", smoothedBarrierStrength.toDouble())
+
             }
             SymbioticChaosReactorV22.saveAtomicState(this@BioShieldService, "clinical_diopter_load.json", snapshot)
                         mainHandler.postDelayed(this, 650L)
@@ -341,9 +366,12 @@ class BioShieldService : Service(), LifecycleOwner {
         ) ?: 38.0f
     }
 
-    private fun latestMediaPipeDistanceCm(rotationDegrees: Int): Float? {
-        val ageMs = System.currentTimeMillis() - cachedOpticalTimestampMs
-        return if (ageMs in 0L..2500L) cachedOpticalDistanceCm else null
+       private fun latestMediaPipeDistanceCm(rotationDegrees: Int): Float? {
+        val now = System.currentTimeMillis()
+        if (now - liveUiOpticalTimestampMs in 0L..2500L && liveUiOpticalDistanceCm != null) {
+            return liveUiOpticalDistanceCm
+        }
+        return if (now - cachedOpticalTimestampMs in 0L..2500L) cachedOpticalDistanceCm else null
     }
 
     private fun latestFhssSonarDistanceCm(): Float? {
