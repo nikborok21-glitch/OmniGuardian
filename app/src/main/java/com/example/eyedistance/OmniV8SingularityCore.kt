@@ -108,7 +108,7 @@ class OmniV8SingularityCore {
 
 class FhssUltrasonicSonar {
     private val sampleRate = 48000
-    private val hopFrequencies = doubleArrayOf(18800.0, 19250.0, 19700.0, 20150.0)
+    private val hopFrequencies = doubleArrayOf(19300.0, 19750.0, 20200.0, 20600.0)
     private var hopIndex = 0
 
     @SuppressLint("MissingPermission")
@@ -116,11 +116,11 @@ class FhssUltrasonicSonar {
         return try {
             val freq = hopFrequencies[hopIndex % hopFrequencies.size]
             hopIndex++
-            val samplesCount = 2400
+            val samplesCount = 3600
             val txBuffer = ShortArray(samplesCount)
             for (i in 0 until samplesCount) {
-                val env = sin(PI * i / samplesCount)
-                val sig = sin(2.0 * PI * freq * i / sampleRate) * env * 0.25
+                val hann = 0.5 * (1.0 - cos(2.0 * PI * i / (samplesCount - 1)))
+                val sig = sin(2.0 * PI * freq * i / sampleRate) * hann * 0.07
                 txBuffer[i] = (sig * Short.MAX_VALUE).toInt().toShort()
             }
 
@@ -130,7 +130,7 @@ class FhssUltrasonicSonar {
                 sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
-                samplesCount * 2
+                samplesCount * 4
             )
             if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                 recorder.release()
@@ -166,8 +166,8 @@ class FhssUltrasonicSonar {
 
             if (read <= 0) return null
             val echoEnergy = goertzelMagnitude(rxBuffer, read, freq, sampleRate)
-            if (echoEnergy < 120.0) return null
-            (48.0 - kotlin.math.log10(echoEnergy) * 9.5).toFloat().coerceIn(14f, 45f)
+            if (echoEnergy < 12.0) return null
+            (46.0 - kotlin.math.log10(echoEnergy) * 11.2).toFloat().coerceIn(14f, 45f)
         } catch (_: Throwable) {
             null
         }
