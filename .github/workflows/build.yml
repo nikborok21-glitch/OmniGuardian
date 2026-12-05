@@ -19,9 +19,6 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Download MediaPipe FaceLandmarker Model
         run: |
           mkdir -p app/src/main/assets
