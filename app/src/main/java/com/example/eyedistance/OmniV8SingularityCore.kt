@@ -167,7 +167,7 @@ class FhssUltrasonicSonar {
             if (read <= 0) return null
             val echoEnergy = goertzelMagnitude(rxBuffer, read, freq, sampleRate)
             if (echoEnergy < 120.0) return null
-            (48.0 - ln10(echoEnergy) * 9.5).toFloat().coerceIn(14f, 45f)
+            (48.0 - kotlin.math.log10(echoEnergy) * 9.5).toFloat().coerceIn(14f, 45f)
         } catch (_: Throwable) {
             null
         }
