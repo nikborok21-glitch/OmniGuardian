@@ -1,12 +1,4 @@
 package com.example.eyedistance
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
-import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.sqrt
 
 import android.Manifest
 import android.app.Notification
@@ -18,35 +10,65 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.provider.Settings
 import android.view.Surface
 import android.view.WindowManager
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import org.json.JSONObject
+import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
 
-class BioShieldService : Service() {
+class BioShieldService : Service(), LifecycleOwner {
 
     companion object {
         const val CHANNEL_ID = "omni_bioshield_foreground_v24"
         const val NOTIFICATION_ID = 1001
         const val ACTION_START_SHIELD = "com.example.eyedistance.ACTION_START_SHIELD"
         const val ACTION_STOP_SHIELD = "com.example.eyedistance.ACTION_STOP_SHIELD"
+        const val ACTION_TEST_FOG = "com.example.eyedistance.ACTION_TEST_FOG"
         const val ACTION_SCREEN_UNLOCKED = "com.example.eyedistance.ACTION_SCREEN_UNLOCKED"
         const val ACTION_GAME_MODE_CHANGED = "com.example.eyedistance.ACTION_GAME_MODE_CHANGED"
         const val EXTRA_IS_GAME_ACTIVE = "extra_is_game_active"
         const val EXTRA_TARGET_DISTANCE_CM = "extra_target_distance_cm"
     }
 
+    private val lifecycleRegistry = LifecycleRegistry(this)
+    override val lifecycle: Lifecycle get() = lifecycleRegistry
+
     private lateinit var chaosProfile: DeviceChaosProfile
     private var zeroPermissionGuardian: ZeroPermissionFallbackGuardian? = null
     private var predictiveGuard: PredictiveApproachGuardV23? = null
     private var sensorFusionBridge: DistanceSensorFusionBridge? = null
+
+    private var opticalEngine: OmniIpdAndDistanceEngine? = null
+    private var calibrationEngine: Camera2OpticalCalibrationEngine? = null
+    private var fhssSonar: FhssUltrasonicSonar? = null
+    private var overlayManager: DualLayerOverlayManager? = null
+    private var cameraProvider: ProcessCameraProvider? = null
+    private val cameraExecutor = Executors.newSingleThreadExecutor()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeFrontCameraId: String = "1"
@@ -55,37 +77,46 @@ class BioShieldService : Service() {
     private var lastAlertTimestampMs: Long = 0L
     private var lastTickTimestampMs: Long = 0L
     private var accumulatedDiopterHours: Float = 0.0f
+    private var lastOpticalAnalyzeMs: Long = 0L
 
-    // Буфер актуальных замеров от внешних анализаторов (CameraX/MediaPipe и FHSS-сонара)
+    @Volatile private var forceTestFogUntilMs: Long = 0L
     @Volatile private var cachedOpticalDistanceCm: Float? = null
     @Volatile private var cachedOpticalTimestampMs: Long = 0L
     @Volatile private var cachedSonarDistanceCm: Float? = null
     @Volatile private var cachedSonarTimestampMs: Long = 0L
     override fun onCreate() {
         super.onCreate()
+        lifecycleRegistry.currentState = Lifecycle.State.CREATED
         createNotificationChannel()
 
-        // 1. V22: Диагностика железа (RAM < 3.5 ГБ, выдвижная камера, интервал кадров)
         chaosProfile = SymbioticChaosReactorV22.analyzeDeviceChaosProfile(this)
         activeFrontCameraId = resolveFrontCameraId()
 
-        // Восстанавливаем накопленные диоптрий-часы из атомарного хранилища
         val savedMetrics = SymbioticChaosReactorV22.loadAtomicState(this, "clinical_diopter_load.json")
         accumulatedDiopterHours = savedMetrics?.optDouble("totalDiopterHours", 0.0)?.toFloat() ?: 0.0f
         targetSafeDistanceCm = savedMetrics?.optDouble("targetSafeDistanceCm", 33.0)?.toFloat() ?: 33.0f
 
-        // 2. Стыковочный мост датчиков: MediaPipe 3D <-> FHSS-ультразвуковой сонар
+        opticalEngine = OmniIpdAndDistanceEngine(this).apply { initLandmarker() }
+        calibrationEngine = Camera2OpticalCalibrationEngine(this)
+        fhssSonar = FhssUltrasonicSonar()
+
+        if (Settings.canDrawOverlays(this)) {
+            overlayManager = DualLayerOverlayManager(this).apply {
+                onSnooze2MinClicked = {
+                    lastAlertTimestampMs = System.currentTimeMillis() + 120_000L
+                    forceTestFogUntilMs = 0L
+                    updateUnifiedOptics(45f, 0f, ClimateBiome.CONTINENTAL_WINTER, 20f, true, false)
+                }
+                attachOverlays()
+            }
+        }
+
         sensorFusionBridge = DistanceSensorFusionBridge(
             context = this,
-            mediaPipeProvider = { rotationDegrees ->
-                latestMediaPipeDistanceCm(rotationDegrees)
-            },
-            fhssSonarProvider = {
-                latestFhssSonarDistanceCm()
-            }
+            mediaPipeProvider = { rotationDegrees -> latestMediaPipeDistanceCm(rotationDegrees) },
+            fhssSonarProvider = { latestFhssSonarDistanceCm() }
         )
 
-        // 3. V23: Предиктивный перехват сближения за 1.15 сек (фильтр дивана, транспорта и игр)
         predictiveGuard = PredictiveApproachGuardV23(
             context = this,
             targetSafeDistanceCm = targetSafeDistanceCm
@@ -98,7 +129,6 @@ class BioShieldService : Service() {
             }
         }
 
-        // 4. V22: Резервный страж без единого разрешения (датчик приближения + гироскоп)
         zeroPermissionGuardian = ZeroPermissionFallbackGuardian(this) {
             if (!OmniPerfectionAuditorV24.shouldPauseSensorsNow(this)) {
                 handleCloseProximityTrigger(source = "ZERO_PERMISSION_FALLBACK", distanceCm = 24.0f)
@@ -106,9 +136,6 @@ class BioShieldService : Service() {
         }
     }
 
-    /**
-     * Вызывается вашим анализатором CameraX + MediaPipe при получении свежего кадра
-     */
     fun onNewOpticalMeasurement(distanceCm: Float?) {
         cachedOpticalDistanceCm = distanceCm
         if (distanceCm != null) {
@@ -116,9 +143,6 @@ class BioShieldService : Service() {
         }
     }
 
-    /**
-     * Вызывается модулем FHSS-сонара (18.8–20.2 кГц) при получении акустического отклика
-     */
     fun onNewSonarMeasurement(distanceCm: Float?) {
         cachedSonarDistanceCm = distanceCm
         if (distanceCm != null) {
@@ -127,6 +151,7 @@ class BioShieldService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lifecycleRegistry.currentState = Lifecycle.State.STARTED
         when (intent?.action) {
             ACTION_STOP_SHIELD -> {
                 stopShieldMonitoring()
@@ -134,9 +159,13 @@ class BioShieldService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_SCREEN_UNLOCKED -> {
-                restartMonitoringCycle()
+            ACTION_TEST_FOG -> {
+                forceTestFogUntilMs = System.currentTimeMillis() + 7000L
+                if (overlayManager == null && Settings.canDrawOverlays(this)) {
+                    overlayManager = DualLayerOverlayManager(this).apply { attachOverlays() }
+                }
             }
+            ACTION_SCREEN_UNLOCKED -> restartMonitoringCycle()
             ACTION_GAME_MODE_CHANGED -> {
                 val isGame = intent.getBooleanExtra(EXTRA_IS_GAME_ACTIVE, false)
                 predictiveGuard?.setFullscreenGameMode(isGame)
@@ -170,6 +199,68 @@ class BioShieldService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
     }
+
+    private fun startFrontCameraPipeline() {
+        if (!hasCameraPermission() || chaosProfile.hasMotorizedFrontCamera) return
+        try {
+            val future = ProcessCameraProvider.getInstance(this)
+            future.addListener({
+                try {
+                    val provider = future.get()
+                    cameraProvider = provider
+                    val analysis = ImageAnalysis.Builder()
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .build()
+
+                    analysis.setAnalyzer(cameraExecutor) { imageProxy ->
+                        processCameraFrame(imageProxy)
+                    }
+
+                    provider.unbindAll()
+                    provider.bindToLifecycle(
+                        this,
+                        CameraSelector.DEFAULT_FRONT_CAMERA,
+                        analysis
+                    )
+                    lifecycleRegistry.currentState = Lifecycle.State.RESUMED
+                } catch (_: Exception) {
+                }
+            }, ContextCompat.getMainExecutor(this))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun processCameraFrame(imageProxy: ImageProxy) {
+        try {
+            val now = System.currentTimeMillis()
+            if (now - lastOpticalAnalyzeMs < 450L) return
+            lastOpticalAnalyzeMs = now
+
+            val rawBitmap = imageProxy.toBitmap()
+            val rotDeg = imageProxy.imageInfo.rotationDegrees
+            val bitmap = if (rotDeg != 0) {
+                val matrix = Matrix().apply { postRotate(rotDeg.toFloat()) }
+                Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true)
+            } else {
+                rawBitmap
+            }
+
+            val focalPx = calibrationEngine?.calibrateForFrontCamera(
+                activeFrontCameraId,
+                bitmap.width,
+                bitmap.height
+            ) ?: 680f
+
+            val frame = opticalEngine?.analyzeFrame(bitmap, focalPx, now)
+            if (frame != null) {
+                onNewOpticalMeasurement(frame.distanceCm)
+            }
+        } catch (_: Exception) {
+        } finally {
+            imageProxy.close()
+        }
+    }
+
     private val monitoringTickRunnable = object : Runnable {
         override fun run() {
             if (!isMonitoringActive) return
@@ -182,16 +273,15 @@ class BioShieldService : Service() {
             }
             lastTickTimestampMs = nowMs
 
-            // 1. V24: Проверка звонка/голосового и температуры батареи
-            val systemState = OmniPerfectionAuditorV24.inspectCallAndThermalState(this@BioShieldService)
-            val nextDelayMs = (chaosProfile.targetFrameIntervalMs * systemState.recommendedIntervalMultiplier).toLong()
-
-            if (systemState.isCallOrVoiceActive) {
-                mainHandler.postDelayed(this, nextDelayMs)
-                return
+            if (ContextCompat.checkSelfPermission(this@BioShieldService, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                Thread {
+                    val sonarCm = fhssSonar?.measureProximityOnceCm()
+                    if (sonarCm != null) {
+                        onNewSonarMeasurement(sonarCm)
+                    }
+                }.start()
             }
 
-            // 2. V22: Угол поворота матрицы камеры для MediaPipe
             val displayRotation = getCurrentDisplayRotation()
             val rotationDegrees = SymbioticChaosReactorV22.computeMediaPipeRotation(
                 context = this@BioShieldService,
@@ -199,16 +289,29 @@ class BioShieldService : Service() {
                 displayRotation = displayRotation
             )
 
-            // 3. Слияние данных: MediaPipe 3D -> FHSS-сонар -> безопасный фоллбэк
             val measuredDistanceCm = obtainCurrentSensorDistanceCm(rotationDegrees)
             val activeSensorSource = sensorFusionBridge?.getActiveSourceTag() ?: "INIT"
-
-            // 4. V23: Прогон замера через предиктивный фильтр Калмана (упреждение 1.15 сек)
             val verdict = predictiveGuard?.onDistanceMeasured(measuredDistanceCm, nowMs)
 
-            // 5. V24: Учёт клинической нагрузки в Диоптрий-Часах (Myopia Control 3.0)
+            val isTestFog = nowMs < forceTestFogUntilMs
+            val effectiveDist = if (isTestFog) 21.0f else measuredDistanceCm
+            val rawBarrier = when {
+                isTestFog -> 0.88f
+                effectiveDist < targetSafeDistanceCm -> ((targetSafeDistanceCm - effectiveDist) / 11f).coerceIn(0.18f, 1.0f)
+                else -> (verdict?.earlyFrostIntensity ?: 0f)
+            }
+
+            overlayManager?.updateUnifiedOptics(
+                distanceCm = effectiveDist,
+                barrierStrength = rawBarrier,
+                biome = ClimateBiome.CONTINENTAL_WINTER,
+                outdoorTempC = 18f,
+                isChildMode = true,
+                isNightAmber = false
+            )
+
             val clinicalLoad = OmniPerfectionAuditorV24.computeDiopterHourIncrement(
-                distanceCm = measuredDistanceCm,
+                distanceCm = effectiveDist,
                 durationSec = dtSec
             )
             accumulatedDiopterHours += clinicalLoad.addedDiopterHours
@@ -217,15 +320,13 @@ class BioShieldService : Service() {
                 put("updatedAtMs", nowMs)
                 put("totalDiopterHours", accumulatedDiopterHours.toDouble())
                 put("targetSafeDistanceCm", targetSafeDistanceCm.toDouble())
-                put("lastDistanceCm", measuredDistanceCm.toDouble())
-                put("activeSensorSource", activeSensorSource)
+                put("lastDistanceCm", effectiveDist.toDouble())
+                put("activeSensorSource", if (isTestFog) "TEST_FOG_DEMO" else activeSensorSource)
                 put("riskLevel", clinicalLoad.riskLevel)
-                put("batteryTempC", systemState.batteryTempCelsius.toDouble())
-                put("earlyFrostIntensity", (verdict?.earlyFrostIntensity ?: 0f).toDouble())
+                put("earlyFrostIntensity", rawBarrier.toDouble())
             }
             SymbioticChaosReactorV22.saveAtomicState(this@BioShieldService, "clinical_diopter_load.json", snapshot)
-
-            mainHandler.postDelayed(this, nextDelayMs)
+                        mainHandler.postDelayed(this, 650L)
         }
     }
 
@@ -252,6 +353,7 @@ class BioShieldService : Service() {
         isMonitoringActive = true
         lastTickTimestampMs = System.currentTimeMillis()
 
+        startFrontCameraPipeline()
         predictiveGuard?.start()
 
         if (!hasCameraPermission() || chaosProfile.hasMotorizedFrontCamera) {
@@ -272,6 +374,10 @@ class BioShieldService : Service() {
     private fun stopShieldMonitoring() {
         isMonitoringActive = false
         mainHandler.removeCallbacks(monitoringTickRunnable)
+        try {
+            cameraProvider?.unbindAll()
+        } catch (_: Exception) {
+        }
         predictiveGuard?.stop()
         zeroPermissionGuardian?.stop()
     }
@@ -284,15 +390,12 @@ class BioShieldService : Service() {
         SymbioticChaosReactorV22.showZeroPermissionFallbackAlert(
             context = this,
             title = "Люми рядом: экран близко (${distanceCm.toInt()} см)",
-            message = "Отодвиньте телефон на ${targetSafeDistanceCm.toInt()} см, чтобы снять напряжение глаз"
+            message = "Отодвиньте телефон на ${targetSafeDistanceCm.toInt()} см"
         )
     }
 
     private fun hasCameraPermission(): Boolean {
-        return ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.CAMERA
-        ) == PackageManager.PERMISSION_GRANTED
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun resolveFrontCameraId(): String {
@@ -326,12 +429,8 @@ class BioShieldService : Service() {
                 CHANNEL_ID,
                 "Omni-Guardian Космо-Щит",
                 NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Предиктивная защита зрения и контроль диоптрий-часов"
-                setShowBadge(false)
-            }
-            val manager = getSystemService(NotificationManager::class.java)
-            manager?.createNotificationChannel(channel)
+            )
+            getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
         }
     }
 
@@ -339,30 +438,30 @@ class BioShieldService : Service() {
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
         val pendingIntent = if (launchIntent != null) {
             PendingIntent.getActivity(
-                this,
-                0,
-                launchIntent,
+                this, 0, launchIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-        } else {
-            null
-        }
+        } else null
 
-        val modeSuffix = if (chaosProfile.isLowRamDevice) " (Эконом-режим RAM)" else ""
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_view)
-            .setContentTitle("Omni-Guardian активен$modeSuffix")
-            .setContentText("Предиктивный щит зрения V24 следит за дистанцией")
+            .setContentTitle("Omni-Guardian активен")
+            .setContentText("Оптика + FHSS-сонар + Туман Люми работают")
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-            .apply {
-                if (pendingIntent != null) setContentIntent(pendingIntent)
-            }
+            .apply { if (pendingIntent != null) setContentIntent(pendingIntent) }
             .build()
     }
 
     override fun onDestroy() {
+        lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
         stopShieldMonitoring()
+        overlayManager?.detachOverlays()
+        overlayManager = null
+        opticalEngine?.close()
+        opticalEngine = null
+        fhssSonar = null
+        cameraExecutor.shutdown()
         predictiveGuard = null
         zeroPermissionGuardian = null
         sensorFusionBridge = null
@@ -371,6 +470,7 @@ class BioShieldService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 }
+
 data class PredictionVerdict(
     val shouldTriggerBarrier: Boolean,
     val earlyFrostIntensity: Float,   // 0.0f .. 1.0f (плавное нарастание инея)
