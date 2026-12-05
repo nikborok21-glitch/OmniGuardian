@@ -242,9 +242,6 @@ object SubpixelMotionAligner {
         return (p00 * (1 - fx) * (1 - fy) + p10 * fx * (1 - fy) + p01 * (1 - fx) * fy + p11 * fx * fy)
     }
 }
-package com.example.eyedistance.v5
-
-import kotlin.math.hypot
 
 object PurkinjePeakLocator {
 
@@ -310,14 +307,6 @@ object PurkinjePeakLocator {
         }
     }
 }
-package com.example.eyedistance.v5
-
-import android.graphics.Rect
-import java.nio.ByteBuffer
-import kotlin.math.abs
-import kotlin.math.hypot
-import kotlin.math.max
-import kotlin.math.min
 
 object DifferentialPurkinjeDetector {
 
@@ -402,9 +391,6 @@ object DifferentialPurkinjeDetector {
         }
     }
 }
-package com.example.eyedistance.v5
-
-import kotlin.math.max
 
 class WeightedKalmanFilter(
     private val processNoiseQ: Float,
@@ -430,16 +416,6 @@ class WeightedKalmanFilter(
         return stateX
     }
 }
-package com.example.eyedistance.v5
-
-import android.app.Activity
-import android.content.Context
-import android.graphics.Rect
-import java.nio.ByteBuffer
-import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.max
-import kotlin.math.sqrt
 
 class OpticCorePupillometerV5(
     private val context: Context,
