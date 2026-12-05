@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Omni-Guardian</string>
+    <string name="accessibility_service_description">Защита настроек родительского контроля и автоматическое скрытие помощника Люми в полноэкранных играх.</string>
+    <string name="device_admin_description">Защита от случайного удаления приложения ребёнком без подтверждения родителя.</string>
+    <string name="notification_channel_shield">Космо-Щит защиты зрения</string>
+</resources>
