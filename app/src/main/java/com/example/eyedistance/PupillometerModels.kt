@@ -1,5 +1,32 @@
 package com.example.eyedistance.v5
 
+import android.app.Activity
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.os.Build
+import android.util.SizeF
+import android.view.WindowInsets
+import androidx.camera.core.ImageProxy
+import java.nio.ByteBuffer
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.asin
+import kotlin.math.atan
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tan
+
 data class DeviceOpticalGeometry(
     val screenWidthMm: Float,
     val screenHeightMm: Float,
@@ -63,13 +90,6 @@ object OpticalConstants {
     const val MAX_VALID_DISTANCE_MM = 800.0f
     const val TARGET_QUALITY_WEIGHT = 18.0f
 }
-package com.example.eyedistance.v5
-
-import android.content.Context
-import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CameraManager
-import android.os.Build
-import android.util.SizeF
 
 object CameraIntrinsicsResolver {
 
@@ -112,11 +132,6 @@ object CameraIntrinsicsResolver {
         }
     }
 }
-package com.example.eyedistance.v5
-
-import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.sin
 
 object GeometryTransformMath {
 
@@ -140,11 +155,6 @@ object GeometryTransformMath {
         return (point.first - originNasion.first) * cosR - (point.second - originNasion.second) * sinR
     }
 }
-package com.example.eyedistance.v5
-
-import android.app.Activity
-import android.os.Build
-import android.view.WindowInsets
 
 object DisplayGeometryDetector {
 
@@ -179,12 +189,6 @@ object DisplayGeometryDetector {
         )
     }
 }
-package com.example.eyedistance.v5
-
-import android.graphics.Rect
-import java.nio.ByteBuffer
-import kotlin.math.abs
-import kotlin.math.max
 
 object SubpixelMotionAligner {
 
