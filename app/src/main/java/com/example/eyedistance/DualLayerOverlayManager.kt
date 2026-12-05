@@ -86,24 +86,7 @@ val params = WindowManager.LayoutParams(
     }
 }
 
-       val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-} else {
-    @Suppress("DEPRECATION")
-    WindowManager.LayoutParams.TYPE_PHONE
-}
-val params = WindowManager.LayoutParams(
-    WindowManager.LayoutParams.MATCH_PARENT,
-    WindowManager.LayoutParams.MATCH_PARENT,
-    overlayType,
-    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-    PixelFormat.TRANSLUCENT
-).apply {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-    }
-}
-
+   
         try {
             windowManager.addView(barrierContainer, params)
             attached = true
