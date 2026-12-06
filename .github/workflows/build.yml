@@ -19,11 +19,6 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Download MediaPipe FaceLandmarker Model
-        run: |
-          mkdir -p app/src/main/assets
-          curl -L -o app/src/main/assets/face_landmarker.task https://googleapis.com
-
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
