@@ -117,10 +117,6 @@ class OmniIpdAndDistanceEngine(private val context: Context) {
         val landmarksList = result.faceLandmarks()
         if (landmarksList.isNullOrEmpty()) return null
 
-
-        val landmarksList = result.faceLandmarks()
-        if (landmarksList.isNullOrEmpty()) return null
-
         // Если в кадре 2 лица (ребёнок + родитель), выбираем ближайшее к экрану (наибольший межзрачковый базис)
         var bestIdx = 0
         var maxSpanPx = 0f
