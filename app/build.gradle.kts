@@ -6,6 +6,9 @@ plugins {
 android {
     namespace = "com.example.eyedistance"
     compileSdk = 35
+androidResources {
+    noCompress += listOf("task", "tflite")
+}
 
     defaultConfig {
         applicationId = "com.example.eyedistance"
