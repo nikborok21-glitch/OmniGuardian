@@ -120,6 +120,9 @@ class FhssUltrasonicSonar(
 
     private var hopIndex = 0
 
+    // Базовый отпечаток кросс-тока корпуса (динамик -> микрофон), обновляется плавно
+    private var baselineEchoEnergy: Float = 8.5f
+
     // Кэшированный банк фильтров Гёрцеля (основная частота + доплеровские сдвиги ±140 Гц)
     private var cachedGoertzelFreq: Float = -1f
     private var cachedGoertzelBank: GoertzelBank? = null
@@ -188,9 +191,17 @@ class FhssUltrasonicSonar(
 
             // Приводим к шкале энергии сигнала
             val scaledEchoEnergy = (peakMagnitude * 32768f) / read
-            if (scaledEchoEnergy < 12.0f) return null
+            if (scaledEchoEnergy < 2.0f) return null
 
-            (46.0 - log10(scaledEchoEnergy.toDouble()) * 11.2).toFloat().coerceIn(14f, 45f)
+            // Плавно обновляем фоновый отпечаток корпуса (динамик -> микрофон)
+            baselineEchoEnergy = baselineEchoEnergy * 0.92f + scaledEchoEnergy * 0.08f
+
+            // Относительный прирост отражения от лица/ладони сверх фона корпуса (работает в темноте)
+            val reflectionRatio = scaledEchoEnergy / baselineEchoEnergy.coerceAtLeast(3.0f)
+            if (reflectionRatio < 1.12f) return null
+
+            // Чем сильнее прирост отражения относительно фона, тем ближе объект (от 14 до 40 см)
+            (38.0f - (reflectionRatio - 1.12f) * 32.0f).toFloat().coerceIn(14f, 40f)
         } catch (_: Throwable) {
             null
         } finally {
