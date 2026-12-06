@@ -103,10 +103,10 @@ class BioShieldService : Service(), LifecycleOwner {
         val savedMetrics = SymbioticChaosReactorV22.loadAtomicState(this, "clinical_diopter_load.json")
         accumulatedDiopterHours = savedMetrics?.optDouble("totalDiopterHours", 0.0)?.toFloat() ?: 0.0f
         targetSafeDistanceCm = savedMetrics?.optDouble("targetSafeDistanceCm", 33.0)?.toFloat() ?: 33.0f
-
+        omniConfig = DeviceCapabilityProfiler.buildConfig(this)
         opticalEngine = OmniIpdAndDistanceEngine(this).apply { initLandmarker() }
         calibrationEngine = Camera2OpticalCalibrationEngine(this)
-        fhssSonar = FhssUltrasonicSonar()
+        fhssSonar = FhssUltrasonicSonar(omniConfig)
 
         if (Settings.canDrawOverlays(this)) {
             overlayManager = DualLayerOverlayManager(this).apply {
@@ -118,8 +118,7 @@ class BioShieldService : Service(), LifecycleOwner {
                 attachOverlays()
             }
         }
-        omniConfig = DeviceCapabilityProfiler.buildConfig(this)
-
+       
         sensorFusionBridge = DistanceSensorFusionBridge(
             context = this,
             mediaPipeProvider = { rotationDegrees -> latestMediaPipeDistanceCm(rotationDegrees) },
