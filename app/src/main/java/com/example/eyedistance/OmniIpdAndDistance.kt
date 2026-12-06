@@ -11,6 +11,7 @@ import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
 import kotlin.math.*
+import com.google.mediapipe.tasks.vision.core.ImageProcessingOptions
 
 data class OpticalTelemetryFrame(
     val distanceCm: Float,
@@ -91,10 +92,11 @@ class OmniIpdAndDistanceEngine(private val context: Context) {
         }
     }
 
-    fun analyzeFrame(
+        fun analyzeFrame(
         bitmap: Bitmap,
         focalFactorPx: Float,
-        timestampMs: Long
+        timestampMs: Long,
+        rotationDegrees: Int = 0
     ): OpticalTelemetryFrame? {
         val detector = faceLandmarker ?: run {
             if (!initLandmarker()) return null
@@ -102,11 +104,19 @@ class OmniIpdAndDistanceEngine(private val context: Context) {
         }
 
         val mpImage = BitmapImageBuilder(bitmap).build()
+        val imageProcessingOptions = ImageProcessingOptions.builder()
+            .setRotationDegrees(rotationDegrees)
+            .build()
+
         val result: FaceLandmarkerResult = try {
-            detector.detect(mpImage)
+            detector.detect(mpImage, imageProcessingOptions)
         } catch (_: Exception) {
             return null
         }
+
+        val landmarksList = result.faceLandmarks()
+        if (landmarksList.isNullOrEmpty()) return null
+
 
         val landmarksList = result.faceLandmarks()
         if (landmarksList.isNullOrEmpty()) return null
