@@ -106,17 +106,47 @@ class OmniV8SingularityCore {
     }
 }
 
-class FhssUltrasonicSonar {
+class FhssUltrasonicSonar(
+    private val config: OmniConfig? = null
+) {
     private val sampleRate = 48000
-    private val hopFrequencies = doubleArrayOf(19300.0, 19750.0, 20200.0, 20600.0)
+    private val samplesCount = 3600 // 75 мс импульс
+
+    private val hopFrequencies: FloatArray = config?.radarFrequencies
+        ?: floatArrayOf(19200f, 19800f, 20400f, 21000f)
+
+    private val preferredAudioSource: Int = config?.audioSource
+        ?: MediaRecorder.AudioSource.UNPROCESSED
+
     private var hopIndex = 0
+
+    // Кэшированный банк фильтров Гёрцеля (основная частота + доплеровские сдвиги ±140 Гц)
+    private var cachedGoertzelFreq: Float = -1f
+    private var cachedGoertzelBank: GoertzelBank? = null
+
+    private fun getDopplerGoertzelBank(centerFreq: Float): GoertzelBank {
+        val existing = cachedGoertzelBank
+        if (existing != null && cachedGoertzelFreq == centerFreq) return existing
+
+        val bank = GoertzelBank(
+            sampleRate = sampleRate,
+            targetFrequencies = floatArrayOf(centerFreq - 140f, centerFreq, centerFreq + 140f),
+            blockSize = samplesCount
+        )
+        cachedGoertzelFreq = centerFreq
+        cachedGoertzelBank = bank
+        return bank
+    }
 
     @SuppressLint("MissingPermission")
     fun measureProximityOnceCm(): Float? {
+        var recorder: AudioRecord? = null
+        var player: AudioTrack? = null
+
         return try {
             val freq = hopFrequencies[hopIndex % hopFrequencies.size]
             hopIndex++
-            val samplesCount = 3600
+
             val txBuffer = ShortArray(samplesCount)
             for (i in 0 until samplesCount) {
                 val hann = 0.5 * (1.0 - cos(2.0 * PI * i / (samplesCount - 1)))
@@ -125,19 +155,9 @@ class FhssUltrasonicSonar {
             }
 
             val rxBuffer = ShortArray(samplesCount)
-            val recorder = AudioRecord(
-                MediaRecorder.AudioSource.UNPROCESSED,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                samplesCount * 4
-            )
-            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                recorder.release()
-                return null
-            }
+            recorder = createSafeRecorder(preferredAudioSource, samplesCount * 4) ?: return null
 
-            val player = AudioTrack.Builder()
+            player = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
@@ -158,33 +178,54 @@ class FhssUltrasonicSonar {
             player.write(txBuffer, 0, samplesCount)
             recorder.startRecording()
             player.play()
-            val read = recorder.read(rxBuffer, 0, samplesCount)
-            player.stop()
-            player.release()
-            recorder.stop()
-            recorder.release()
 
+            val read = recorder.read(rxBuffer, 0, samplesCount)
             if (read <= 0) return null
-            val echoEnergy = goertzelMagnitude(rxBuffer, read, freq, sampleRate)
-            if (echoEnergy < 12.0) return null
-            (46.0 - kotlin.math.log10(echoEnergy) * 11.2).toFloat().coerceIn(14f, 45f)
+
+            // Анализ через банк фильтров Гёрцеля (учитывает доплеровский сдвиг при движении)
+            val bank = getDopplerGoertzelBank(freq)
+            val peakMagnitude = bank.maxEnergy(rxBuffer)
+
+            // Приводим к шкале энергии сигнала
+            val scaledEchoEnergy = (peakMagnitude * 32768f) / read
+            if (scaledEchoEnergy < 12.0f) return null
+
+            (46.0 - log10(scaledEchoEnergy.toDouble()) * 11.2).toFloat().coerceIn(14f, 45f)
         } catch (_: Throwable) {
             null
+        } finally {
+            // Гарантированное освобождение микрофона и динамика даже при ошибке или входящем звонке
+            try { player?.stop() } catch (_: Throwable) {}
+            try { player?.release() } catch (_: Throwable) {}
+            try { recorder?.stop() } catch (_: Throwable) {}
+            try { recorder?.release() } catch (_: Throwable) {}
         }
     }
 
-    private fun goertzelMagnitude(samples: ShortArray, count: Int, targetFreq: Double, rate: Int): Double {
-        val k = (0.5 + (count * targetFreq) / rate).toInt()
-        val omega = (2.0 * PI * k) / count
-        val coeff = 2.0 * cos(omega)
-        var q0 = 0.0
-        var q1 = 0.0
-        var q2 = 0.0
-        for (i in 0 until count) {
-            q0 = coeff * q1 - q2 + samples[i]
-            q2 = q1
-            q1 = q0
+    @SuppressLint("MissingPermission")
+    private fun createSafeRecorder(primarySource: Int, bufferSize: Int): AudioRecord? {
+        val sourcesToTry = listOf(
+            primarySource,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        ).distinct()
+
+        for (src in sourcesToTry) {
+            try {
+                val rec = AudioRecord(
+                    src,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize
+                )
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    return rec
+                }
+                rec.release()
+            } catch (_: Throwable) {
+            }
         }
-        return sqrt(q1 * q1 + q2 * q2 - q1 * q2 * coeff) / count
+        return null
     }
 }
