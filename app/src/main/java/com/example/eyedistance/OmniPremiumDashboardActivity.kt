@@ -125,24 +125,44 @@ class OmniPremiumDashboardActivity : ComponentActivity() {
             setOnClickListener { requestAllPermissions() }
         }
 
-        val calibrateBtn = Button(this).apply {
+         val calibrateBtn = Button(this).apply {
             text = "КАЛИБРОВАТЬ НА 30 СМ"
             setOnClickListener {
-                val cur = BioShieldService.liveUiOpticalDistanceCm
-                if (cur != null) {
-                    opticalEngine?.calibrateAt30Cm(cur)
-                    Toast.makeText(
-                        this@OmniPremiumDashboardActivity,
-                        "Оптика откалибрована под 30 см!",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                } else {
-                    Toast.makeText(
-                        this@OmniPremiumDashboardActivity,
-                        "Сначала запустите защиту и посмотрите в камеру",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                val samples = mutableListOf<Float>()
+                val handler = android.os.Handler(android.os.Looper.getMainLooper())
+                var step = 0
+                isEnabled = false
+                text = "КАЛИБРОВКА (ДЕРЖИТЕ 30 СМ)..."
+
+                val sampler = object : Runnable {
+                    override fun run() {
+                        BioShieldService.liveUiOpticalDistanceCm?.let { samples.add(it) }
+                        step++
+                        if (step < 5) {
+                            handler.postDelayed(this, 120L)
+                        } else {
+                            isEnabled = true
+                            text = "КАЛИБРОВАТЬ НА 30 СМ"
+                            if (samples.isNotEmpty()) {
+                                val sorted = samples.sorted()
+                                val medianCm = sorted[sorted.size / 2]
+                                opticalEngine?.calibrateAt30Cm(medianCm)
+                                Toast.makeText(
+                                    this@OmniPremiumDashboardActivity,
+                                    "Оптика откалибрована! IPD: ${opticalEngine?.userIpdMm?.toInt()} мм",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } else {
+                                Toast.makeText(
+                                    this@OmniPremiumDashboardActivity,
+                                    "Сначала запустите защиту и посмотрите в камеру",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
                 }
+                handler.post(sampler)
             }
         }
 
