@@ -65,6 +65,8 @@ class BioShieldService : Service(), LifecycleOwner {
     private var zeroPermissionGuardian: ZeroPermissionFallbackGuardian? = null
     private var predictiveGuard: PredictiveApproachGuardV23? = null
     private var sensorFusionBridge: DistanceSensorFusionBridge? = null
+    private var omniConfig: OmniConfig? = null
+
 
     private var opticalEngine: OmniIpdAndDistanceEngine? = null
     private var calibrationEngine: Camera2OpticalCalibrationEngine? = null
@@ -116,12 +118,16 @@ class BioShieldService : Service(), LifecycleOwner {
                 attachOverlays()
             }
         }
+        omniConfig = DeviceCapabilityProfiler.buildConfig(this)
 
         sensorFusionBridge = DistanceSensorFusionBridge(
             context = this,
             mediaPipeProvider = { rotationDegrees -> latestMediaPipeDistanceCm(rotationDegrees) },
             fhssSonarProvider = { latestFhssSonarDistanceCm() }
-        )
+        ).apply {
+            startGyroGating()
+        }
+
 
         predictiveGuard = PredictiveApproachGuardV23(
             context = this,
@@ -495,6 +501,7 @@ class BioShieldService : Service(), LifecycleOwner {
         cameraExecutor.shutdown()
         predictiveGuard = null
         zeroPermissionGuardian = null
+        sensorFusionBridge?.stopGyroGating()
         sensorFusionBridge = null
         super.onDestroy()
     }
