@@ -4,21 +4,26 @@ import android.content.Context
 import android.graphics.PixelFormat
 import android.os.Build
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.util.function.Consumer
 
 /**
- * Сшитый двухслойный менеджер экранных оверлеев V21:
+ * Сшитый двухслойный менеджер экранных оверлеев V21 + GPU Blur Engine:
  * 1. Терапевтический слой (прозрачный для касаний: мягкий анти-ШИМ и фовеальная поддержка)
- * 2. Защитный барьерный слой (ClimateAdaptiveWowFogView + живой Люми V21 + отсрочка 2 мин)
+ * 2. Защитный барьерный слой (GPU FLAG_BLUR_BEHIND + ClimateAdaptiveWowFogView + живой Люми V21)
  */
 class DualLayerOverlayManager(private val context: Context) {
 
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val omniConfig = DeviceCapabilityProfiler.buildConfig(context)
     private var attached = false
+    private var isSystemBlurActive = true
+    private var lastAppliedBlurRadius = -1
 
     private val barrierContainer = FrameLayout(context)
     val climateFogView = ClimateAdaptiveWowFogView(context)
@@ -29,10 +34,21 @@ class DualLayerOverlayManager(private val context: Context) {
 
     var onSnooze2MinClicked: (() -> Unit)? = null
 
+    private val blurStateListener: Consumer<Boolean>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        Consumer { enabled ->
+            isSystemBlurActive = enabled
+            if (!enabled) {
+                lastAppliedBlurRadius = 0
+                safeApplyWindowChanges(activeBarrier = promptRow.visibility == View.VISIBLE, targetBlurRadius = 0)
+            }
+        }
+    } else null
+
     init {
-        barrierContainer.addView(climateFogView, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
-        ))
+        barrierContainer.addView(
+            climateFogView,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
 
         val lumiSize = (116 * context.resources.displayMetrics.density).toInt()
         val lumiLp = FrameLayout.LayoutParams(lumiSize, lumiSize).apply {
@@ -62,34 +78,54 @@ class DualLayerOverlayManager(private val context: Context) {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             bottomMargin = (44 * context.resources.displayMetrics.density).toInt()
         }
-        promptRow.visibility = android.view.View.GONE
+        promptRow.visibility = View.GONE
         barrierContainer.addView(promptRow, promptLp)
+
+        // Слушатель системного состояния блюра (защита от перехода One UI в энергосбережение)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && blurStateListener != null) {
+            barrierContainer.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    isSystemBlurActive = windowManager.isCrossWindowBlurEnabled
+                    windowManager.addCrossWindowBlurEnabledListener(blurStateListener)
+                }
+
+                override fun onViewDetachedFromWindow(v: View) {
+                    windowManager.removeCrossWindowBlurEnabledListener(blurStateListener)
+                }
+            })
+        }
     }
 
     fun attachOverlays() {
         if (attached) return
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-} else {
-    @Suppress("DEPRECATION")
-    WindowManager.LayoutParams.TYPE_PHONE
-}
-val params = WindowManager.LayoutParams(
-    WindowManager.LayoutParams.MATCH_PARENT,
-    WindowManager.LayoutParams.MATCH_PARENT,
-    overlayType,
-    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-    PixelFormat.TRANSLUCENT
-).apply {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-    }
-}
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
 
-   
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                blurBehindRadius = 0
+            }
+        }
+
         try {
             windowManager.addView(barrierContainer, params)
             attached = true
+            lastAppliedBlurRadius = 0
         } catch (_: Exception) {
         }
     }
@@ -101,6 +137,7 @@ val params = WindowManager.LayoutParams(
         } catch (_: Exception) {
         }
         attached = false
+        lastAppliedBlurRadius = -1
     }
 
     fun updateUnifiedOptics(
@@ -111,10 +148,20 @@ val params = WindowManager.LayoutParams(
         isChildMode: Boolean,
         isNightAmber: Boolean
     ) {
+        val activeBarrier = barrierStrength > 0.12f
+
+        // Если системный GPU-блюр отключен (энергосбережение или бюджетный телефон),
+        // усиливаем плотность тумана (фолбэк), чтобы экран оставался читаемым для защиты глаз
+        val effectiveBarrierStrength = if (!isSystemBlurActive || omniConfig.blurRadius == 0) {
+            (barrierStrength * 1.35f).coerceIn(0f, 1f)
+        } else {
+            barrierStrength
+        }
+
         climateFogView.activeBiome = biome
         climateFogView.isChildMode = isChildMode
         climateFogView.isNightAmberMode = isNightAmber
-        climateFogView.barrierStrength = barrierStrength
+        climateFogView.barrierStrength = effectiveBarrierStrength
 
         floatingLumiView.currentDistanceCm = distanceCm
         floatingLumiView.outdoorTempCelsius = outdoorTempC
@@ -125,20 +172,51 @@ val params = WindowManager.LayoutParams(
         }
         floatingLumiView.updateOverlayVisibility()
 
-        val activeBarrier = barrierStrength > 0.12f
-        promptRow.visibility = if (activeBarrier) android.view.View.VISIBLE else android.view.View.GONE
+        promptRow.visibility = if (activeBarrier) View.VISIBLE else View.GONE
         promptLabel.text = "Дистанция ${distanceCm.toInt()} см — отодвиньте на 35 см  "
 
-        if (attached) {
-            val lp = barrierContainer.layoutParams as? WindowManager.LayoutParams ?: return
-            val newFlags = if (activeBarrier) {
-                lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        // Плавный расчет радиуса GPU-размытия (от 0 до 64px на S26 Ultra)
+        val targetBlurRadius = if (activeBarrier && isSystemBlurActive && omniConfig.blurRadius > 0) {
+            (omniConfig.blurRadius * barrierStrength).toInt().coerceIn(0, omniConfig.blurRadius)
+        } else {
+            0
+        }
+
+        safeApplyWindowChanges(activeBarrier, targetBlurRadius)
+    }
+
+    private fun safeApplyWindowChanges(activeBarrier: Boolean, targetBlurRadius: Int) {
+        if (!attached || !barrierContainer.isAttachedToWindow) return
+        val lp = barrierContainer.layoutParams as? WindowManager.LayoutParams ?: return
+
+        var newFlags = if (activeBarrier) {
+            lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        } else {
+            lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+
+        var blurChanged = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Обновляем радиус блюра с шагом в 2px, чтобы не дергать SurfaceFlinger лишний раз
+            val quantizedRadius = (targetBlurRadius / 2) * 2
+            if (quantizedRadius > 0) {
+                newFlags = newFlags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
             } else {
-                lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                newFlags = newFlags and WindowManager.LayoutParams.FLAG_BLUR_BEHIND.inv()
             }
-            if (newFlags != lp.flags) {
-                lp.flags = newFlags
-                try { windowManager.updateViewLayout(barrierContainer, lp) } catch (_: Exception) {}
+
+            if (quantizedRadius != lastAppliedBlurRadius) {
+                lp.blurBehindRadius = quantizedRadius
+                lastAppliedBlurRadius = quantizedRadius
+                blurChanged = true
+            }
+        }
+
+        if (newFlags != lp.flags || blurChanged) {
+            lp.flags = newFlags
+            try {
+                windowManager.updateViewLayout(barrierContainer, lp)
+            } catch (_: Exception) {
             }
         }
     }
