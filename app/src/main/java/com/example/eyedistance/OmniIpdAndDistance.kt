@@ -250,10 +250,12 @@ class OmniIpdAndDistanceEngine(private val context: Context) {
         return (kalmanDistCm + kalmanVelocityCmPerSec * futureSec).coerceIn(10f, 120f)
     }
 
-    fun calibrateAt30Cm(currentMeasuredCm: Float) {
-        if (currentMeasuredCm > 8f) {
+       fun calibrateAt30Cm(currentMeasuredCm: Float) {
+        if (currentMeasuredCm in 15f..65f) {
             val scale = 30.0f / currentMeasuredCm
-            userIpdMm = (userIpdMm * scale).coerceIn(48f, 74f)
+            // Плавная коррекция с шагом 0.65 и жёсткими анатомическими границами (55..67 мм)
+            val targetIpd = (userIpdMm * scale).coerceIn(55.0f, 67.0f)
+            userIpdMm = (userIpdMm * 0.35f + targetIpd * 0.65f).coerceIn(55.0f, 67.0f)
             kalmanDistCm = 30.0f
             kalmanVelocityCmPerSec = 0f
             yawFilter.reset()
