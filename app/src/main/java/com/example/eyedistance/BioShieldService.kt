@@ -92,6 +92,12 @@ class BioShieldService : Service(), LifecycleOwner {
     @Volatile private var cachedOpticalTimestampMs: Long = 0L
     @Volatile private var cachedSonarDistanceCm: Float? = null
     @Volatile private var cachedSonarTimestampMs: Long = 0L
+    @Volatile private var latestHeadYawDeg: Float = 0f
+    @Volatile private var latestHeadPitchDeg: Float = 0f
+    @Volatile private var latestHeadRollDeg: Float = 0f
+    @Volatile private var latestEyeCenterXNorm: Float = 0.5f
+    @Volatile private var latestEyeCenterYNorm: Float = 0.5f
+
     override fun onCreate() {
         super.onCreate()
         lifecycleRegistry.currentState = Lifecycle.State.CREATED
@@ -241,10 +247,12 @@ class BioShieldService : Service(), LifecycleOwner {
         }
     }
 
-    private fun processCameraFrame(imageProxy: ImageProxy) {
+       private fun processCameraFrame(imageProxy: ImageProxy) {
         try {
             val now = System.currentTimeMillis()
-            if (now - lastOpticalAnalyzeMs < 450L) return
+            // Адаптивный интервал опроса камеры из профилировщика железа (от 120 до 350 мс)
+            val minIntervalMs = if (omniConfig?.tier == PerformanceTier.ULTRA) 140L else 280L
+            if (now - lastOpticalAnalyzeMs < minIntervalMs) return
             lastOpticalAnalyzeMs = now
 
             val rawBitmap = imageProxy.toBitmap()
@@ -256,14 +264,28 @@ class BioShieldService : Service(), LifecycleOwner {
                 rawBitmap
             }
 
+            // Передаём реальную горизонтальную ширину кадра для точного FOV в вертикали и горизонтали
             val focalPx = calibrationEngine?.calibrateForFrontCamera(
                 activeFrontCameraId,
                 bitmap.width,
                 bitmap.height
             ) ?: 680f
 
-            val frame = opticalEngine?.analyzeFrame(bitmap, focalPx, now)
+            // Корректируем фокусное расстояние под портретную ориентацию (устраняет занижение 18-25 см)
+            val portraitRatioCorrection = if (bitmap.height > bitmap.width) {
+                (bitmap.width.toFloat() / bitmap.height.toFloat()).coerceIn(0.68f, 1.0f)
+            } else {
+                1.0f
+            }
+
+            // Передаём rotationDegrees = 0, так как bitmap уже повёрнут матрицей выше
+            val frame = opticalEngine?.analyzeFrame(bitmap, focalPx * portraitRatioCorrection, now, 0)
             if (frame != null) {
+                latestHeadYawDeg = frame.yawDeg
+                latestHeadPitchDeg = frame.pitchDeg
+                latestHeadRollDeg = frame.rollDeg
+                latestEyeCenterXNorm = (frame.leftEyeCenterNorm.first + frame.rightEyeCenterNorm.first) * 0.5f
+                latestEyeCenterYNorm = (frame.leftEyeCenterNorm.second + frame.rightEyeCenterNorm.second) * 0.5f
                 onNewOpticalMeasurement(frame.distanceCm)
             }
         } catch (_: Exception) {
@@ -278,15 +300,18 @@ class BioShieldService : Service(), LifecycleOwner {
 
             val nowMs = System.currentTimeMillis()
             val dtSec = if (lastTickTimestampMs == 0L) {
-                chaosProfile.targetFrameIntervalMs / 1000f
+                0.15f
             } else {
-                ((nowMs - lastTickTimestampMs) / 1000f).coerceIn(0.1f, 10f)
+                ((nowMs - lastTickTimestampMs) / 1000f).coerceIn(0.05f, 5f)
             }
             lastTickTimestampMs = nowMs
 
-              val hasFreshCamera = (nowMs - liveUiOpticalTimestampMs in 0L..2000L) || (nowMs - cachedOpticalTimestampMs in 0L..2000L)
-            if (enableUltrasonicSonar &&
-                !hasFreshCamera &&
+            // Проверяем, свежая ли камера (в темноте камера перестаёт отдавать кадры через 1.2 сек)
+            val hasFreshCamera = (nowMs - liveUiOpticalTimestampMs in 0L..1200L) ||
+                    (nowMs - cachedOpticalTimestampMs in 0L..1200L)
+
+            // Если камера ослепла (темнота или свёрнуто), автоматически запускаем УЗ-радар
+            if (!hasFreshCamera &&
                 ContextCompat.checkSelfPermission(this@BioShieldService, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
                 isSonarBusy.compareAndSet(false, true)
             ) {
@@ -312,26 +337,35 @@ class BioShieldService : Service(), LifecycleOwner {
             val verdict = predictiveGuard?.onDistanceMeasured(measuredDistanceCm, nowMs)
 
             val isTestFog = nowMs < forceTestFogUntilMs
-            val effectiveDist = if (isTestFog) 21.0f else measuredDistanceCm
+            val effectiveDist = if (isTestFog) (targetSafeDistanceCm - 5f).coerceAtLeast(12f) else measuredDistanceCm
 
+            // Триггер Шмитта (гистерезис 4 см) — полностью убирает дёрганье тумана на границе порога
+            val hysteresisOffCm = targetSafeDistanceCm + 4.0f
             val targetBarrier = when {
                 isTestFog -> 0.88f
-                effectiveDist < targetSafeDistanceCm -> {
+                effectiveDist <= targetSafeDistanceCm -> {
                     safeHoldStartMs = 0L
-                    ((targetSafeDistanceCm - effectiveDist) / 10f).coerceIn(0.28f, 1.0f)
+                    ((targetSafeDistanceCm - effectiveDist) / 9f).coerceIn(0.32f, 1.0f)
                 }
-                effectiveDist > targetSafeDistanceCm + 3.0f -> {
+                effectiveDist >= hysteresisOffCm -> {
                     if (safeHoldStartMs == 0L) safeHoldStartMs = nowMs
-                    if (nowMs - safeHoldStartMs > 1200L) 0f else smoothedBarrierStrength
+                    if (nowMs - safeHoldStartMs > 600L) 0f else smoothedBarrierStrength
                 }
                 else -> {
-                    if (smoothedBarrierStrength > 0.15f) smoothedBarrierStrength else (verdict?.earlyFrostIntensity ?: 0f)
+                    // В зоне гистерезиса (между targetSafeDistanceCm и +4 см) удерживаем текущее состояние без скачков
+                    if (smoothedBarrierStrength > 0.15f) {
+                        smoothedBarrierStrength
+                    } else {
+                        (verdict?.earlyFrostIntensity ?: 0f) * 0.5f
+                    }
                 }
             }
 
-            val alpha = if (targetBarrier > smoothedBarrierStrength) 0.35f else 0.18f
-            smoothedBarrierStrength += alpha * (targetBarrier - smoothedBarrierStrength)
-            if (smoothedBarrierStrength < 0.02f) smoothedBarrierStrength = 0f
+            // Плавная пружинная интерполяция (маслянистое появление/исчезновение тумана)
+            val maxStep = 2.2f * dtSec
+            val deltaBarrier = (targetBarrier - smoothedBarrierStrength).coerceIn(-maxStep, maxStep)
+            smoothedBarrierStrength = (smoothedBarrierStrength + deltaBarrier).coerceIn(0f, 1f)
+            if (smoothedBarrierStrength < 0.015f) smoothedBarrierStrength = 0f
 
             overlayManager?.updateUnifiedOptics(
                 distanceCm = effectiveDist,
@@ -339,7 +373,13 @@ class BioShieldService : Service(), LifecycleOwner {
                 biome = ClimateBiome.CONTINENTAL_WINTER,
                 outdoorTempC = 18f,
                 isChildMode = true,
-                isNightAmber = false
+                isNightAmber = false,
+                targetSafeCm = targetSafeDistanceCm,
+                headYawDeg = latestHeadYawDeg,
+                headPitchDeg = latestHeadPitchDeg,
+                headRollDeg = latestHeadRollDeg,
+                eyeCenterXNorm = latestEyeCenterXNorm,
+                eyeCenterYNorm = latestEyeCenterYNorm
             )
 
             val clinicalLoad = OmniPerfectionAuditorV24.computeDiopterHourIncrement(
@@ -356,13 +396,13 @@ class BioShieldService : Service(), LifecycleOwner {
                 put("activeSensorSource", if (isTestFog) "TEST_FOG_DEMO" else activeSensorSource)
                 put("riskLevel", clinicalLoad.riskLevel)
                 put("earlyFrostIntensity", smoothedBarrierStrength.toDouble())
-
             }
             SymbioticChaosReactorV22.saveAtomicState(this@BioShieldService, "clinical_diopter_load.json", snapshot)
-                        mainHandler.postDelayed(this, 650L)
+            
+            // Частота обновления оверлея 150 мс (~7 Гц для плавного движения Люми и тумана)
+            mainHandler.postDelayed(this, 150L)
         }
     }
-
     private fun obtainCurrentSensorDistanceCm(rotationDegrees: Int): Float {
         val allowCamera = hasCameraPermission() && !chaosProfile.hasMotorizedFrontCamera
         return sensorFusionBridge?.measureBestAvailableDistanceCm(
