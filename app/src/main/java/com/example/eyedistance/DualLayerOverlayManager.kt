@@ -1,7 +1,9 @@
 package com.example.eyedistance
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.view.Gravity
 import android.view.View
@@ -45,25 +47,33 @@ class DualLayerOverlayManager(private val context: Context) {
     } else null
 
     init {
+        val density = context.resources.displayMetrics.density
+
         barrierContainer.addView(
             climateFogView,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
         )
 
-        val lumiSize = (116 * context.resources.displayMetrics.density).toInt()
+        val lumiSize = (116 * density).toInt()
         val lumiLp = FrameLayout.LayoutParams(lumiSize, lumiSize).apply {
             gravity = Gravity.TOP or Gravity.END
-            topMargin = (52 * context.resources.displayMetrics.density).toInt()
-            marginEnd = (12 * context.resources.displayMetrics.density).toInt()
+            topMargin = (52 * density).toInt()
+            marginEnd = (12 * density).toInt()
         }
         barrierContainer.addView(floatingLumiView, lumiLp)
 
         promptRow.orientation = LinearLayout.HORIZONTAL
         promptRow.gravity = Gravity.CENTER
-        promptRow.setPadding(24, 16, 24, 16)
+        promptRow.setPadding((16 * density).toInt(), (10 * density).toInt(), (16 * density).toInt(), (10 * density).toInt())
+        promptRow.background = GradientDrawable().apply {
+            setColor(0xE60F172A.toInt())
+            cornerRadius = 28f * density
+            setStroke((1.5f * density).toInt(), 0x6638BDF8)
+        }
+
         promptLabel.setTextColor(0xFFFFFFFF.toInt())
-        promptLabel.textSize = 14f
-        promptLabel.text = "Отодвиньте экран на 35 см"
+        promptLabel.textSize = 13.5f
+        promptLabel.text = "Отодвиньте экран на 30 см"
 
         snoozeBtn.text = "Отложить 2 мин"
         snoozeBtn.textSize = 12f
@@ -76,7 +86,7 @@ class DualLayerOverlayManager(private val context: Context) {
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            bottomMargin = (44 * context.resources.displayMetrics.density).toInt()
+            bottomMargin = (44 * density).toInt()
         }
         promptRow.visibility = View.GONE
         barrierContainer.addView(promptRow, promptLp)
@@ -146,9 +156,16 @@ class DualLayerOverlayManager(private val context: Context) {
         biome: ClimateBiome,
         outdoorTempC: Float,
         isChildMode: Boolean,
-        isNightAmber: Boolean
+        isNightAmber: Boolean,
+        targetSafeCm: Float = 30f,
+        headYawDeg: Float = 0f,
+        headPitchDeg: Float = 0f,
+        headRollDeg: Float = 0f,
+        eyeCenterXNorm: Float = 0.5f,
+        eyeCenterYNorm: Float = 0.5f
     ) {
-        val activeBarrier = barrierStrength > 0.12f
+        val activeBarrier = barrierStrength > 0.08f
+        val density = context.resources.displayMetrics.density
 
         // Если системный GPU-блюр отключен (энергосбережение или бюджетный телефон),
         // усиливаем плотность тумана (фолбэк), чтобы экран оставался читаемым для защиты глаз
@@ -172,8 +189,27 @@ class DualLayerOverlayManager(private val context: Context) {
         }
         floatingLumiView.updateOverlayVisibility()
 
-        promptRow.visibility = if (activeBarrier) View.VISIBLE else View.GONE
-        promptLabel.text = "Дистанция ${distanceCm.toInt()} см — отодвиньте на 35 см  "
+        // Живой 3D-параллакс и магнитное слежение Люми за взглядом
+        val parallaxX = ((eyeCenterXNorm - 0.5f) * 56f * density).coerceIn(-34f * density, 34f * density)
+        val parallaxY = ((eyeCenterYNorm - 0.5f) * 44f * density).coerceIn(-26f * density, 26f * density)
+        // При срабатывании барьера Люми плавно выплывает ближе к центру экрана, привлекая внимание
+        val alertShiftX = -barrierStrength * 64f * density
+        val alertShiftY = barrierStrength * 48f * density
+
+        floatingLumiView.translationX = parallaxX + alertShiftX
+        floatingLumiView.translationY = parallaxY + alertShiftY
+        floatingLumiView.rotation = (headRollDeg * 0.45f).coerceIn(-22f, 22f)
+        floatingLumiView.rotationY = (headYawDeg * 0.55f).coerceIn(-28f, 28f)
+        floatingLumiView.rotationX = (-headPitchDeg * 0.45f).coerceIn(-22f, 22f)
+
+        // Адаптивный отступ плашки в альбомном/портретном режиме + синхронизация с порогом слайдера
+        val isLandscape = context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        (promptRow.layoutParams as? FrameLayout.LayoutParams)?.bottomMargin =
+            ((if (isLandscape) 14 else 44) * density).toInt()
+
+        val showPrompt = activeBarrier && distanceCm < targetSafeCm
+        promptRow.visibility = if (showPrompt) View.VISIBLE else View.GONE
+        promptLabel.text = "Дистанция ${distanceCm.toInt()} см — отодвиньте на ${targetSafeCm.toInt()} см  "
 
         // Плавный расчет радиуса GPU-размытия (от 0 до 64px на S26 Ultra)
         val targetBlurRadius = if (activeBarrier && isSystemBlurActive && omniConfig.blurRadius > 0) {
