@@ -196,11 +196,19 @@ class DualLayerOverlayManager(private val context: Context) {
         val alertShiftX = -barrierStrength * 64f * density
         val alertShiftY = barrierStrength * 48f * density
 
-        floatingLumiView.translationX = parallaxX + alertShiftX
-        floatingLumiView.translationY = parallaxY + alertShiftY
-        floatingLumiView.rotation = (headRollDeg * 0.45f).coerceIn(-22f, 22f)
-        floatingLumiView.rotationY = (headYawDeg * 0.55f).coerceIn(-28f, 28f)
-        floatingLumiView.rotationX = (-headPitchDeg * 0.45f).coerceIn(-22f, 22f)
+              val targetRot = (headRollDeg * 0.45f).coerceIn(-22f, 22f)
+        val targetRotY = (headYawDeg * 0.55f).coerceIn(-28f, 28f)
+        val targetRotX = (-headPitchDeg * 0.45f).coerceIn(-22f, 22f)
+
+        floatingLumiView.animate()
+            .translationX(parallaxX + alertShiftX)
+            .translationY(parallaxY + alertShiftY)
+            .rotation(targetRot)
+            .rotationY(targetRotY)
+            .rotationX(targetRotX)
+            .setDuration(145L)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .start()
 
         // Адаптивный отступ плашки в альбомном/портретном режиме + синхронизация с порогом слайдера
         val isLandscape = context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
