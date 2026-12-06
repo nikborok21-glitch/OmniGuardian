@@ -117,6 +117,7 @@ class FhssUltrasonicSonar(
 
     private val preferredAudioSource: Int = config?.audioSource
         ?: MediaRecorder.AudioSource.UNPROCESSED
+    var onBlowDetected: (() -> Unit)? = null
 
     private var hopIndex = 0
 
@@ -184,6 +185,20 @@ class FhssUltrasonicSonar(
 
             val read = recorder.read(rxBuffer, 0, samplesCount)
             if (read <= 0) return null
+            
+                        // Детектор сдувания тумана дыханием (низкочастотный поток воздуха в микрофон)
+            var sumSq = 0.0
+            var diffSum = 0.0
+            for (i in 1 until read) {
+                val s = rxBuffer[i].toDouble()
+                sumSq += s * s
+                diffSum += abs(s - rxBuffer[i - 1])
+            }
+            val rms = sqrt(sumSq / read)
+            val avgDiff = diffSum / read
+            if (rms > 2200.0 && (avgDiff / rms.coerceAtLeast(1.0)) < 0.28) {
+                onBlowDetected?.invoke()
+            }
 
             // Анализ через банк фильтров Гёрцеля (учитывает доплеровский сдвиг при движении)
             val bank = getDopplerGoertzelBank(freq)
