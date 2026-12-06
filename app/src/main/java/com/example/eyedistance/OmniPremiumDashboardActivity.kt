@@ -40,7 +40,9 @@ class OmniPremiumDashboardActivity : ComponentActivity() {
     private var calibrationEngine: Camera2OpticalCalibrationEngine? = null
     private var lastFrameMs = 0L
     private var currentThresholdCm = 33
-
+    @Volatile private var cameraDebugStatus: String = "Ожидание запуска..."
+    @Volatile private var lockedRotationDeg: Int? = null
+    private var missStreak = 0
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
@@ -74,9 +76,11 @@ class OmniPremiumDashboardActivity : ComponentActivity() {
             liveMetricsText.text = buildString {
                 appendLine("Дистанция до глаз: ${"%.1f".format(dist)} см")
                 appendLine("Активный датчик: $source")
+                appendLine("Камера: $cameraDebugStatus")
                 appendLine("Плотность тумана/инея: ${(frost * 100).toInt()}%")
             }
-            uiHandler.postDelayed(this, 400L)
+
+        uiHandler.postDelayed(this, 400L)
         }
     }
 
@@ -267,6 +271,7 @@ class OmniPremiumDashboardActivity : ComponentActivity() {
                     val provider = future.get()
                     cameraProvider = provider
                     val analysis = ImageAnalysis.Builder()
+                        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
 
@@ -276,35 +281,64 @@ class OmniPremiumDashboardActivity : ComponentActivity() {
 
                     provider.unbindAll()
                     provider.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, analysis)
-                } catch (_: Exception) {
+                    cameraDebugStatus = "Поток открыт, ждём кадр..."
+                } catch (e: Exception) {
+                    cameraDebugStatus = "Ошибка bind: ${e.message}"
                 }
             }, ContextCompat.getMainExecutor(this))
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            cameraDebugStatus = "Ошибка provider: ${e.message}"
         }
     }
 
     private fun processFrame(imageProxy: ImageProxy) {
         try {
             val now = System.currentTimeMillis()
-            if (now - lastFrameMs < 250L) return
+            if (now - lastFrameMs < 220L) return
             lastFrameMs = now
 
-            val raw = imageProxy.toBitmap()
-            val rot = imageProxy.imageInfo.rotationDegrees
-            val bmp = if (rot != 0) {
-                val m = Matrix().apply { postRotate(rot.toFloat()) }
-                Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
-            } else {
-                raw
+            val bitmap = imageProxy.toBitmap()
+            val reportedRot = imageProxy.imageInfo.rotationDegrees
+
+            val modelReady = opticalEngine?.initLandmarker() ?: false
+            if (!modelReady) {
+                cameraDebugStatus = "Ошибка: модель face_landmarker.task не загружена!"
+                return
             }
 
-            val focal = calibrationEngine?.calibrateForFrontCamera("1", bmp.width, bmp.height) ?: 680f
-            val res = opticalEngine?.analyzeFrame(bmp, focal, now)
-            if (res != null) {
-                BioShieldService.liveUiOpticalDistanceCm = res.distanceCm
-                BioShieldService.liveUiOpticalTimestampMs = now
+            // Автоподбор угла матрицы: находим рабочий поворот камеры S26 Ultra с первой секунды
+            val candidateAngles = if (lockedRotationDeg != null) {
+                listOf(lockedRotationDeg!!)
+            } else {
+                listOf(reportedRot, 270, 0, 90, 180).distinct()
             }
-        } catch (_: Exception) {
+
+            val focal = calibrationEngine?.calibrateForFrontCamera("1", bitmap.width, bitmap.height) ?: 680f
+            var detectedFrame: OpticalTelemetryFrame? = null
+            var usedAngle = reportedRot
+
+            for (angle in candidateAngles) {
+                val res = opticalEngine?.analyzeFrame(bitmap, focal, now, angle)
+                if (res != null) {
+                    detectedFrame = res
+                    usedAngle = angle
+                    break
+                }
+            }
+
+            if (detectedFrame != null) {
+                lockedRotationDeg = usedAngle
+                missStreak = 0
+                BioShieldService.liveUiOpticalDistanceCm = detectedFrame.distanceCm
+                BioShieldService.liveUiOpticalTimestampMs = now
+                cameraDebugStatus = "ОК (${bitmap.width}x${bitmap.height}, угол $usedAngle°, IPD: ${detectedFrame.interpupillaryMm.toInt()}мм)"
+            } else {
+                missStreak++
+                if (missStreak > 5) lockedRotationDeg = null
+                cameraDebugStatus = "Кадр ${bitmap.width}x${bitmap.height} (углы $candidateAngles): лицо не найдено"
+            }
+        } catch (e: Exception) {
+            cameraDebugStatus = "Сбой кадра: ${e.javaClass.simpleName}: ${e.message}"
         } finally {
             imageProxy.close()
         }
