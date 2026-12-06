@@ -112,7 +112,12 @@ class BioShieldService : Service(), LifecycleOwner {
         omniConfig = DeviceCapabilityProfiler.buildConfig(this)
         opticalEngine = OmniIpdAndDistanceEngine(this).apply { initLandmarker() }
         calibrationEngine = Camera2OpticalCalibrationEngine(this)
-        fhssSonar = FhssUltrasonicSonar(omniConfig)
+        fhssSonar = FhssUltrasonicSonar(omniConfig).apply {
+            onBlowDetected = {
+                mainHandler.post { overlayManager?.climateFogView?.blowSteamClearWave() }
+            }
+        }
+
 
         if (Settings.canDrawOverlays(this)) {
             overlayManager = DualLayerOverlayManager(this).apply {
@@ -297,6 +302,23 @@ class BioShieldService : Service(), LifecycleOwner {
     private val monitoringTickRunnable = object : Runnable {
         override fun run() {
             if (!isMonitoringActive) return
+            val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+            val isScreenActive = (pm?.isInteractive == true) && (km?.isKeyguardLocked == false)
+
+            if (!isScreenActive) {
+                smoothedBarrierStrength = 0f
+                overlayManager?.updateUnifiedOptics(
+                    distanceCm = 40f,
+                    barrierStrength = 0f,
+                    biome = ClimateBiome.CONTINENTAL_WINTER,
+                    outdoorTempC = 18f,
+                    isChildMode = true,
+                    isNightAmber = false
+                )
+                mainHandler.postDelayed(this, 1000L)
+                return
+            }
 
             val nowMs = System.currentTimeMillis()
             val dtSec = if (lastTickTimestampMs == 0L) {
