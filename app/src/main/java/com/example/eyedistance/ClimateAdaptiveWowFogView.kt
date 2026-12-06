@@ -13,9 +13,9 @@ import kotlin.math.hypot
 import kotlin.math.sin
 
 /**
- * Климатически-адаптивный интерактивный барьер V21:
+ * Климатически-адаптивный интерактивный барьер V21 (OS-Native Glass Layer):
  * - Меняет физику, частицы и палитру под активный биом (Арктика, Континентальная зима, Лес, Пустыня, Тропики)
- * - Поддерживает протирание инея пальцем с тактильным откликом и сдувание через микрофон
+ * - Поддерживает протирание инея пальцем с тактильным откликом и сдувание через микрофон без чёрных артефактов
  * - Учитывает ночной янтарный фильтр 2200K
  */
 class ClimateAdaptiveWowFogView @JvmOverloads constructor(
@@ -43,10 +43,6 @@ class ClimateAdaptiveWowFogView @JvmOverloads constructor(
         xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
     }
 
-    init {
-        setLayerType(LAYER_TYPE_HARDWARE, null)
-    }
-
     fun blowSteamClearWave() {
         wipePoints.add(PointF(width * 0.5f, height * 0.5f))
         wipePoints.add(PointF(width * 0.42f, height * 0.46f))
@@ -72,12 +68,12 @@ class ClimateAdaptiveWowFogView @JvmOverloads constructor(
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (barrierStrength <= 0.02f) {
+        if (barrierStrength <= 0.02f || width == 0 || height == 0) {
             wipePoints.clear()
             return
         }
         phase += 0.04f
-        val alpha = (barrierStrength * 215).toInt().coerceIn(0, 230)
+        val alpha = (barrierStrength * 205).toInt().coerceIn(0, 220)
 
         val baseColor = when {
             isNightAmberMode -> Color.argb(alpha, 54, 30, 8)
@@ -88,23 +84,31 @@ class ClimateAdaptiveWowFogView @JvmOverloads constructor(
             else -> Color.argb(alpha, 185, 235, 228)
         }
 
-        // Периферийный градиент с прозрачным окном в центре
+        // Изолированный offscreen-слой: PorterDuff.Mode.CLEAR стирает только туман, открывая GPU-блюр под ним
+        val saveCount = canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
+
         val cx = width * 0.5f
         val cy = height * 0.48f
         val radius = hypot(cx, cy).coerceAtLeast(100f)
         fogPaint.shader = RadialGradient(
             cx, cy, radius,
-            intArrayOf(Color.TRANSPARENT, Color.argb((alpha * 0.45f).toInt(), Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor)), baseColor),
+            intArrayOf(
+                Color.TRANSPARENT,
+                Color.argb((alpha * 0.42f).toInt(), Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor)),
+                baseColor
+            ),
             floatArrayOf(0.28f, 0.65f, 1.0f),
             Shader.TileMode.CLAMP
         )
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), fogPaint)
         fogPaint.shader = null
 
-        // Протёртые пальцем окошки в инее/тумане
-        val wipeRadius = 56f * resources.displayMetrics.density
-        for (pt in wipePoints) {
-            canvas.drawCircle(pt.x, pt.y, wipeRadius, clearPaint)
+        // Протёртые пальцем или дыханием окошки в инее
+        if (wipePoints.isNotEmpty()) {
+            val wipeRadius = 56f * resources.displayMetrics.density
+            for (pt in wipePoints) {
+                canvas.drawCircle(pt.x, pt.y, wipeRadius, clearPaint)
+            }
         }
 
         // Кристаллы инея по краям в зимних биомах
@@ -116,6 +120,8 @@ class ClimateAdaptiveWowFogView @JvmOverloads constructor(
                 canvas.drawCircle(fx, height - 24f - (i % 3) * 14f, 5f + (i % 4) * 2.5f, fogPaint)
             }
         }
+
+        canvas.restoreToCount(saveCount)
     }
 
     private fun triggerTextureTick() {
@@ -129,7 +135,7 @@ class ClimateAdaptiveWowFogView @JvmOverloads constructor(
             context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-       vibrator?.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK))
+            vibrator?.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK))
         }
     }
 }
