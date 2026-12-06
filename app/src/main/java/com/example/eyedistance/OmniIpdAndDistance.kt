@@ -7,11 +7,11 @@ import android.hardware.camera2.CameraManager
 import android.util.SizeF
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.vision.core.ImageProcessingOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
 import kotlin.math.*
-import com.google.mediapipe.tasks.vision.core.ImageProcessingOptions
 
 data class OpticalTelemetryFrame(
     val distanceCm: Float,
@@ -65,6 +65,11 @@ class OmniIpdAndDistanceEngine(private val context: Context) {
     private var kalmanVelocityCmPerSec = 0f
     private var lastUpdateMs = 0L
 
+    // Полировка углов 3D-камеры (OneEuroFilter со сбросом при потере лица > 150 мс)
+    private val yawFilter = OneEuroFilter(minCutoff = 1.2f, beta = 0.08f)
+    private val pitchFilter = OneEuroFilter(minCutoff = 1.2f, beta = 0.08f)
+    private val rollFilter = OneEuroFilter(minCutoff = 1.2f, beta = 0.08f)
+
     // Калиброванный IPD пользователя (по умолчанию: ребёнок ~56мм, взрослый ~63мм)
     var userIpdMm: Float
         get() = prefs.getFloat("calibrated_ipd_mm", 58.0f)
@@ -92,7 +97,7 @@ class OmniIpdAndDistanceEngine(private val context: Context) {
         }
     }
 
-        fun analyzeFrame(
+    fun analyzeFrame(
         bitmap: Bitmap,
         focalFactorPx: Float,
         timestampMs: Long,
@@ -138,7 +143,6 @@ class OmniIpdAndDistanceEngine(private val context: Context) {
 
         val lm = landmarksList[bestIdx]
         if (lm.size <= 473) return null
-
         // Центры радужек (MediaPipe Iris: 468 левый, 473 правый)
         val lx = lm[468].x() * w
         val ly = lm[468].y() * h
@@ -164,29 +168,42 @@ class OmniIpdAndDistanceEngine(private val context: Context) {
         val forehead = lm[10]
         val chin = lm[152]
 
+        // Радиальная компенсация искажений широкоугольной фронтальной камеры по краям экрана
+        val normOffsetX = (nose.x() - 0.5f) * 2f
+        val normOffsetY = (nose.y() - 0.5f) * 2f
+        val r2 = (normOffsetX * normOffsetX + normOffsetY * normOffsetY).coerceIn(0f, 1.5f)
+        val radialScale = 1.0f + 0.165f * r2
+
         val yawNorm = ((nose.x() - (leftCheek.x() + rightCheek.x()) * 0.5f) /
                 (abs(rightCheek.x() - leftCheek.x()).coerceAtLeast(0.01f)))
-        val yawRad = (yawNorm * 1.15f).coerceIn(-1.1f, 1.1f)
-        val yawDeg = Math.toDegrees(yawRad.toDouble()).toFloat()
+        val yawRad = (yawNorm * 1.15f * radialScale).coerceIn(-1.1f, 1.1f)
+        val rawYawDeg = Math.toDegrees(yawRad.toDouble()).toFloat()
 
         val pitchNorm = ((nose.y() - (forehead.y() + chin.y()) * 0.5f) /
                 (abs(chin.y() - forehead.y()).coerceAtLeast(0.01f)))
-        val pitchDeg = Math.toDegrees((pitchNorm * 1.1f).toDouble()).toFloat()
-        val rollDeg = Math.toDegrees(atan2((ry - ly).toDouble(), (rx - lx).toDouble())).toFloat()
+        val rawPitchDeg = Math.toDegrees((pitchNorm * 1.1f * radialScale).toDouble()).toFloat()
+        val rawRollDeg = Math.toDegrees(atan2((ry - ly).toDouble(), (rx - lx).toDouble())).toFloat()
 
-        val cosCorrection = cos(yawRad).coerceIn(0.45f, 1.0f)
+        // Сглаживание углов OneEuroFilter + инверсия для фронтальной камеры (устранение зеркальности)
+        val timestampNs = timestampMs * 1_000_000L
+        val smoothYawDeg = yawFilter.filter(-rawYawDeg, timestampNs)
+        val smoothPitchDeg = pitchFilter.filter(rawPitchDeg, timestampNs)
+        val smoothRollDeg = rollFilter.filter(-rawRollDeg, timestampNs)
 
-        // Расчёт дистанции в сантиметрах (1 мм = 0.1 см)
+        val cosCorrection = cos(Math.toRadians(smoothYawDeg.toDouble()).toFloat()).coerceIn(0.45f, 1.0f)
+
+        // Расчёт дистанции в сантиметрах с компенсацией широкоугольной дисторсии на краях
         val effectiveBasisPx = if (glareDetected) outerCanthalPx * 0.66f else irisDistPx
-        val rawDistCm = ((userIpdMm * 0.1f * focalFactorPx * cosCorrection) / effectiveBasisPx)
+        val rawDistCm = ((userIpdMm * 0.1f * focalFactorPx * cosCorrection * (1.0f + 0.06f * r2)) / effectiveBasisPx)
             .coerceIn(10f, 120f)
 
-        // Предиктивный фильтр Калмана
-        if (lastUpdateMs == 0L) {
+        // Предиктивный фильтр Калмана со сбросом скорости при долгой потере лица
+        val elapsedMs = timestampMs - lastUpdateMs
+        if (lastUpdateMs == 0L || elapsedMs > 250L) {
             kalmanDistCm = rawDistCm
             kalmanVelocityCmPerSec = 0f
         } else {
-            val dt = ((timestampMs - lastUpdateMs).coerceIn(16L, 2000L)) / 1000f
+            val dt = (elapsedMs.coerceIn(16L, 250L)) / 1000f
             val predicted = kalmanDistCm + kalmanVelocityCmPerSec * dt
             val residual = rawDistCm - predicted
             kalmanDistCm = predicted + 0.42f * residual
@@ -214,9 +231,9 @@ class OmniIpdAndDistanceEngine(private val context: Context) {
             distanceCm = kalmanDistCm,
             confidence = if (glareDetected) 0.78f else 0.96f,
             interpupillaryMm = userIpdMm,
-            pitchDeg = pitchDeg,
-            yawDeg = yawDeg,
-            rollDeg = rollDeg,
+            pitchDeg = smoothPitchDeg,
+            yawDeg = smoothYawDeg,
+            rollDeg = smoothRollDeg,
             leftEyeEar = leftEar,
             rightEyeEar = rightEar,
             leftEyeCenterNorm = Pair(lm[468].x(), lm[468].y()),
@@ -239,6 +256,9 @@ class OmniIpdAndDistanceEngine(private val context: Context) {
             userIpdMm = (userIpdMm * scale).coerceIn(48f, 74f)
             kalmanDistCm = 30.0f
             kalmanVelocityCmPerSec = 0f
+            yawFilter.reset()
+            pitchFilter.reset()
+            rollFilter.reset()
         }
     }
 
